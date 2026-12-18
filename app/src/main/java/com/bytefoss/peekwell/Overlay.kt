@@ -120,7 +120,9 @@ class Overlay(private val ctx: Context) {
         if (window != null) return
         val displayMetrics = ctx.resources.displayMetrics
         val alertSize = Cam.getAlertSize(ctx)
-        val widthPercent = when (alertSize) { "small" -> 22; "large" -> 40; else -> 30 }
+        // a share of the screen's width: a TV's, or twice as much on a screen held upright, as a phone is
+        val isUpright = displayMetrics.heightPixels > displayMetrics.widthPixels
+        val widthPercent = when (alertSize) { "small" -> 22; "large" -> 40; else -> 30 } * (if (isUpright) 2 else 1)
         val cardWidth = displayMetrics.widthPixels * widthPercent / 100
         val cardHeight = cardWidth * 9 / 16
         // Android TV's safe area: 5% in from each edge, as some TVs crop the picture (overscan)

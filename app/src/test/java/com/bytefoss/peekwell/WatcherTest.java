@@ -242,8 +242,8 @@ public class WatcherTest {
         onvif.syncClock();
         onvif.findServiceAddresses();
         assertEquals(camera.service().replace("/onvif/service", "/onvif/events"), cam.eventsUrl);
-        assertEquals("rtsp://someone:old@127.0.0.1:554/live/main", cam.streamUrlHd); // the biggest profile
-        assertEquals("rtsp://someone:old@127.0.0.1:554/live/sub", cam.streamUrlSd); // the smallest
+        assertEquals("rtsp://127.0.0.1:554/live/main", cam.streamUrlHd); // the biggest profile, at its own IP, no login
+        assertEquals("rtsp://127.0.0.1:554/live/sub", cam.streamUrlSd); // the smallest
         String hdStreamUrl = cam.getStreamUrl(true);
         assertTrue(hdStreamUrl, hdStreamUrl.endsWith("@127.0.0.1:554/live/main") && !hdStreamUrl.contains("old"));
         // what it can detect, asked at the events address it gave

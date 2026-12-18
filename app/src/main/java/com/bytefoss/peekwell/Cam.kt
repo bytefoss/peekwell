@@ -29,6 +29,10 @@ class Cam {
     @JvmField var deviceId = ""
     // Paused from the grid: no alerts from it until the user resumes them
     @JvmField var isPaused = false
+    // A new address discovery found it at, waiting for the user to accept (Cam.applyDiscovery); "" when none. And the
+    // last one the user turned down, so it isn't offered again
+    @JvmField var movedTo = ""
+    @JvmField var moveDeclined = ""
 
     /**
      * Moves the camera to a new address (its router gave it another IP), in the addresses it said it uses for events
@@ -48,12 +52,16 @@ class Cam {
     /** The detections to choose from for this camera, most important first. */
     fun listKinds(): List<String> = kinds.ifEmpty { Onvif.listLabels() }
 
-    /** The full-resolution stream, or the small one for tiles and the popup. */
+    /**
+     * The full-resolution stream, or the small one for tiles and the popup, with the login saved here. Always at the
+     * camera's own IP: the camera only picks the port and path, so the login never goes to another host it names.
+     */
     fun getStreamUrl(hd: Boolean): String {
+        val ip = host.substringBefore(':')
         val streamUrl = if (hd) streamUrlHd else streamUrlSd
         // any login the camera put in its address gives way to the one saved here
-        val address = streamUrl.removePrefix("rtsp://").substringAfter('@')
-            .ifEmpty { host.substringBefore(':') + ":554/" + if (hd) "stream1" else "stream2" }
+        val address = (if (streamUrl.startsWith("rtsp://")) Onvif.pinHost(streamUrl, ip) else "").removePrefix("rtsp://")
+            .ifEmpty { "$ip:554/" + if (hd) "stream1" else "stream2" }
         return "rtsp://" + Uri.encode(user) + ":" + Uri.encode(pass) + "@" + address
     }
 
@@ -82,6 +90,8 @@ class Cam {
                         kindsOff = cameraJson.optJSONArray("kinds_off")?.let { HashSet(readStrings(it)) } ?: getKindsOff(ctx)
                         deviceId = cameraJson.optString("device_id")
                         isPaused = cameraJson.optBoolean("paused")
+                        movedTo = cameraJson.optString("moved_to")
+                        moveDeclined = cameraJson.optString("move_declined")
                     }
                 }
             } catch (ignored: JSONException) {
@@ -97,7 +107,8 @@ class Cam {
                 camerasJson.put(JSONObject().put("name", camera.name).put("host", camera.host).put("user", camera.user)
                     .put("pass", camera.pass).put("events", camera.eventsUrl).put("stream_hd", camera.streamUrlHd)
                     .put("stream_sd", camera.streamUrlSd).put("kinds", JSONArray(camera.kinds))
-                    .put("kinds_off", JSONArray(camera.kindsOff.sorted())).put("device_id", camera.deviceId).put("paused", camera.isPaused))
+                    .put("kinds_off", JSONArray(camera.kindsOff.sorted())).put("device_id", camera.deviceId).put("paused", camera.isPaused)
+                    .put("moved_to", camera.movedTo).put("move_declined", camera.moveDeclined))
             }
             getPrefs(ctx).edit().putString("cams", camerasJson.toString()).apply()
         }
@@ -132,40 +143,115 @@ class Cam {
         @JvmStatic
         fun setAlertSound(ctx: Context, mode: String) = getPrefs(ctx).edit().putString("sound_mode", mode).apply()
 
+        // Held while the camera list is read, changed and saved by discovery or a move answer, so neither saves a
+        // stale copy over the other's change
+        private val LOCK = Any()
+
         /**
          * One ONVIF discovery pass over the saved cameras: learns the stable ID of any camera answering at its address
-         * that hasn't one yet, and moves any found under its ID at another address. Saves what changed; true when a
-         * camera moved. Takes about 3 s: call it off the main thread.
+         * that hasn't one yet, and notes or withdraws a new address for any that seems to have moved, for the user to
+         * accept (see applyDiscovery). Saves what changed; true when a camera has a new address to offer. Takes about
+         * 3 s: call it off the main thread.
          */
         @JvmStatic
         fun updateFromDiscovery(ctx: Context): Boolean {
-            val cams = loadCameras(ctx)
-            if (cams.isEmpty()) return false
-            val idsBefore = cams.map { it.deviceId }
-            val moved = applyDiscovery(cams, Onvif.discoverCameras(3_000))
-            val learned = cams.indices.count { idsBefore[it].isEmpty() && cams[it].deviceId.isNotEmpty() }
-            if (learned > 0) Log.i("peekwell", "learned the stable ID of $learned camera(s)")
-            for (cam in moved) Log.i("peekwell", "${cam.name} moved to ${cam.host}")
-            if (moved.isNotEmpty() || learned > 0) saveCameras(ctx, cams)
-            return moved.isNotEmpty()
+            if (loadCameras(ctx).isEmpty()) return false
+            val found = Onvif.discoverCameras(3_000)
+            // read again after the 3 s of discovery, so a change made meanwhile isn't saved over
+            synchronized(LOCK) {
+                val cams = loadCameras(ctx)
+                val before = cams.map { listOf(it.deviceId, it.movedTo, it.moveDeclined) }
+                val offered = applyDiscovery(cams, found)
+                val learned = cams.indices.count { before[it][0].isEmpty() && cams[it].deviceId.isNotEmpty() }
+                if (learned > 0) Log.i("peekwell", "learned the stable ID of $learned camera(s)")
+                for (cam in offered) Log.i("peekwell", "${cam.name} may have moved to ${cam.movedTo}; asking before using it")
+                if (cams.map { listOf(it.deviceId, it.movedTo, it.moveDeclined) } != before) saveCameras(ctx, cams)
+                return offered.isNotEmpty()
+            }
         }
 
-        /** What one discovery pass (address, model, ID) changes in cams, in place; the cameras that moved. */
+        /**
+         * What one discovery pass (address, model, ID) changes in cams, in place: learns missing IDs, and sets movedTo
+         * on a camera that seems to have moved. It never moves one: the ID isn't secret, and any device on the network
+         * can answer with it, so the user accepts each move. A camera is only offered a new address when nothing
+         * answers at its saved one, exactly one address answers with its ID, and that address is on a local network;
+         * an offer that no longer holds is withdrawn. One answering at its saved address again also forgets the
+         * address the user turned down. Returns the cameras with a new address to offer.
+         */
         @JvmStatic
         fun applyDiscovery(cams: List<Cam>, found: List<Triple<String, String, String>>): List<Cam> {
-            val moved = mutableListOf<Cam>()
+            val offered = mutableListOf<Cam>()
             for (cam in cams) {
+                val ip = cam.host.substringBefore(':')
                 if (cam.deviceId.isEmpty()) {
-                    cam.deviceId = found.firstOrNull { it.first.substringBefore(':') == cam.host.substringBefore(':') }?.third.orEmpty()
+                    cam.deviceId = found.firstOrNull { it.first.substringBefore(':') == ip }?.third.orEmpty()
                     continue
                 }
-                val now = found.firstOrNull { it.third == cam.deviceId } ?: continue
-                if (now.first.substringBefore(':') != cam.host.substringBefore(':')) {
-                    cam.moveTo(now.first)
-                    moved += cam
+                if (found.any { it.first.substringBefore(':') == ip }) { // still, or again, where it was saved
+                    cam.movedTo = ""
+                    cam.moveDeclined = ""
+                    continue
                 }
+                val address = found.filter { it.third == cam.deviceId }.map { it.first }.distinct().singleOrNull()
+                if (address == null || !isLocalAddress(address.substringBefore(':')) || address == cam.moveDeclined) {
+                    cam.movedTo = ""
+                    continue
+                }
+                if (address == cam.movedTo) continue
+                cam.movedTo = address
+                offered += cam
             }
-            return moved
+            return offered
+        }
+
+        /**
+         * The user accepted the new address offered for the camera with this ID: discovery runs again first, and it
+         * moves only if the same address is still the one to offer. True when it moved. Takes about 3 s: call it off
+         * the main thread.
+         */
+        @JvmStatic
+        fun acceptMove(ctx: Context, deviceId: String): Boolean {
+            val found = Onvif.discoverCameras(3_000)
+            synchronized(LOCK) {
+                val cams = loadCameras(ctx)
+                val cam = cams.firstOrNull { it.deviceId == deviceId && it.movedTo.isNotEmpty() } ?: return false
+                val offeredTo = cam.movedTo
+                applyDiscovery(cams, found)
+                val isMoved = cam.movedTo == offeredTo
+                if (isMoved) {
+                    cam.moveTo(offeredTo)
+                    cam.movedTo = ""
+                    Log.i("peekwell", "${cam.name} moved to $offeredTo")
+                } else {
+                    Log.i("peekwell", "${cam.name}: $offeredTo no longer looks like its new address; not moved")
+                }
+                saveCameras(ctx, cams)
+                return isMoved
+            }
+        }
+
+        /**
+         * The user put off (asked again on a later discovery) or turned down (not offered again until the camera
+         * answers at its saved address) the new address offered for the camera with this ID.
+         */
+        @JvmStatic
+        fun setAsideMove(ctx: Context, deviceId: String, isDeclined: Boolean) {
+            synchronized(LOCK) {
+                val cams = loadCameras(ctx)
+                val cam = cams.firstOrNull { it.deviceId == deviceId && it.movedTo.isNotEmpty() } ?: return
+                if (isDeclined) cam.moveDeclined = cam.movedTo
+                cam.movedTo = ""
+                saveCameras(ctx, cams)
+            }
+        }
+
+        /** Whether an IPv4 address is a home or local network one (10/8, 172.16/12, 192.168/16, 169.254/16). */
+        @JvmStatic
+        fun isLocalAddress(ip: String): Boolean {
+            val parts = ip.split('.').map { it.toIntOrNull() ?: return false }
+            if (parts.size != 4 || parts.any { it !in 0..255 }) return false
+            val (a, b) = parts
+            return a == 10 || (a == 172 && b in 16..31) || (a == 192 && b == 168) || (a == 169 && b == 254)
         }
 
         private fun readStrings(array: JSONArray?): List<String> = (0 until (array?.length() ?: 0)).map { array!!.getString(it) }

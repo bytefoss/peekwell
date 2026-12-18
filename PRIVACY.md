@@ -8,7 +8,8 @@ tracking, and it doesn't send anything to us or to anyone else.
 ## What the app does with your information
 
 - **Camera details.** The names, addresses, usernames and passwords of the cameras you add are stored only on your
-  TV, in Peekwell's private storage, which other apps can't read. They're used only to connect to those cameras.
+  TV, in Peekwell's private storage, which other apps can't read. They're left out of device backups
+  and transfers to a new device. They're used only to connect to those cameras.
 - **Video and alerts.** Live video and detection events go straight from your cameras to your TV. They aren't
   recorded, stored or sent anywhere else.
 - **Finding cameras.** When you add a camera, Peekwell looks for cameras on your TV's own local network, using

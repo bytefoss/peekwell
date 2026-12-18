@@ -43,6 +43,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -169,7 +171,7 @@ class SettingsActivity : ComponentActivity() {
                 var status by remember { mutableStateOf("") }
                 Column(
                     Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer)
-                        .verticalScroll(rememberScrollState()).padding(horizontal = 96.dp, vertical = 40.dp),
+                        .pageInsets().verticalScroll(rememberScrollState()).pageMargins(horizontal = 96.dp, vertical = 40.dp),
                 ) {
                     // The version sits beside the title: a plain text at the bottom can't be focused, so the remote
                     // could never scroll down to it
@@ -245,7 +247,7 @@ class LicensesActivity : ComponentActivity() {
                 val backFocus = remember { FocusRequester() }
                 val textFocus = remember { FocusRequester() }
                 Column(
-                    Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 96.dp, vertical = 40.dp),
+                    Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).pagePadding(horizontal = 96.dp, vertical = 40.dp),
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text("Open source licenses", Modifier.weight(1f), style = MaterialTheme.typography.headlineLargeEmphasized,
@@ -347,7 +349,7 @@ private fun ProblemReport(ctx: ComponentActivity) {
     LaunchedEffect(report) { runCatching { (if (report != null) againFocus else backFocus).requestFocus() } }
 
     Column(
-        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).padding(horizontal = 96.dp, vertical = 40.dp),
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).pagePadding(horizontal = 96.dp, vertical = 40.dp),
     ) {
         val shownReport = report
         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -504,8 +506,8 @@ private fun Setup(activity: ComponentActivity, cams: MutableList<Cam>, index: In
 
     // the page on a container tone: Material colours segmented rows with surface, so they stand out from it
     Column(
-        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).verticalScroll(rememberScrollState())
-            .padding(horizontal = 96.dp, vertical = 40.dp),
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).pageInsets()
+            .verticalScroll(rememberScrollState()).pageMargins(horizontal = 96.dp, vertical = 40.dp),
     ) {
         Text("Edit camera", style = MaterialTheme.typography.headlineLargeEmphasized, color = MaterialTheme.colorScheme.onSurface)
         Hint(LOGIN_HINT)
@@ -727,8 +729,8 @@ private fun AddCamera(activity: ComponentActivity, cams: MutableList<Cam>) {
 
     // a step fits on one TV screen: each has its one main action in view without scrolling
     Column(
-        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).verticalScroll(scroll)
-            .padding(horizontal = 96.dp, vertical = 32.dp),
+        Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surfaceContainer).pageInsets().verticalScroll(scroll)
+            .pageMargins(horizontal = 96.dp, vertical = 32.dp),
     ) {
         Row(verticalAlignment = Alignment.Top) {
             Column(Modifier.weight(1f)) {
@@ -747,11 +749,17 @@ private fun AddCamera(activity: ComponentActivity, cams: MutableList<Cam>) {
                         style = MaterialTheme.typography.titleLarge, color = MaterialTheme.colorScheme.primary)
                 }
             }
-            // the camera live beside the title, so it's plain it works before it's added, and always in view
-            if (step == 3) {
+            // the camera live beside the title, so it's plain it works before it's added, and always in view; under
+            // it on a phone, where there's no room beside it
+            if (step == 3 && !isCompactWidth()) {
                 ElevatedCard(Modifier.padding(start = 24.dp).size(288.dp, 162.dp), shape = MaterialTheme.shapes.large) {
                     LiveVideo(camera, hd = false, Modifier.fillMaxSize())
                 }
+            }
+        }
+        if (step == 3 && isCompactWidth()) {
+            ElevatedCard(Modifier.padding(top = 16.dp).fillMaxWidth().aspectRatio(16f / 9f), shape = MaterialTheme.shapes.large) {
+                LiveVideo(camera, hd = false, Modifier.fillMaxSize())
             }
         }
         // the new step slides in from the right going forward, from the left going back. Only the new one moves: a

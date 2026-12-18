@@ -14,9 +14,13 @@
     <uses-feature android:name="android.software.leanback" android:required="true" />
     <uses-feature android:name="android.hardware.touchscreen" android:required="false" />
 
-    <!-- Cleartext: ONVIF on the cameras is plain HTTP on the home network. -->
+    <!-- Cleartext: ONVIF on the cameras is plain HTTP on the home network.
+         No backup or device-to-device transfer: the saved camera logins stay on this TV. -->
     <application
         android:name=".CamApp"
+        android:allowBackup="false"
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="Peekwell"
         android:icon="@drawable/icon"
         android:banner="@drawable/banner"

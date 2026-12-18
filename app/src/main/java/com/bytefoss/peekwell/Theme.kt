@@ -10,7 +10,18 @@ import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
+import android.content.pm.PackageManager
 import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.media3.common.VideoSize
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.ContainedLoadingIndicator
@@ -129,10 +140,44 @@ internal val AppColors = darkColorScheme(
 @Composable
 fun CamTheme(content: @Composable () -> Unit) {
     MaterialExpressiveTheme(colorScheme = AppColors, motionScheme = MotionScheme.expressive()) {
-        // No 48 dp touch target round small controls: a TV has no touch screen, and the invisible margin would put
-        // the focus ring further from a button above and below than at its sides
-        CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified, content = content)
+        // No 48 dp touch target round small controls on a TV: it has no touch screen, and the invisible margin would
+        // put the focus ring further from a button above and below than at its sides. A phone keeps it, for fingers
+        if (isTv()) CompositionLocalProvider(LocalMinimumInteractiveComponentSize provides Dp.Unspecified, content = content)
+        else content()
     }
+}
+
+/** A TV, driven by a remote, rather than a phone or tablet: only a TV shows what the remote's buttons do. */
+@Composable
+fun isTv(): Boolean {
+    val ctx = LocalContext.current
+    return remember { ctx.packageManager.hasSystemFeature(PackageManager.FEATURE_LEANBACK) }
+}
+
+/** Narrower than a small tablet, as a phone held upright is: pages take phone margins and one column. */
+@Composable
+fun isCompactWidth(): Boolean = LocalConfiguration.current.screenWidthDp < 600
+
+/**
+ * A page's margins: horizontal and vertical on a TV or a wide screen, which keep it inside the TV's safe area;
+ * phone-sized ones on a narrow screen. Clear of the status and navigation bars and the keyboard too, which a TV
+ * doesn't have.
+ */
+@Composable
+fun Modifier.pagePadding(horizontal: Dp, vertical: Dp): Modifier = pageInsets().pageMargins(horizontal, vertical)
+
+/**
+ * Keeps a page clear of the status and navigation bars and the keyboard. On a scrolling page it goes before
+ * verticalScroll, and pageMargins after it, so what scrolls stops at the bars instead of passing under them.
+ */
+@Composable
+fun Modifier.pageInsets(): Modifier = windowInsetsPadding(WindowInsets.safeDrawing)
+
+/** A page's own margins, inside pageInsets: as given on a TV or a wide screen, phone-sized on a narrow one. */
+@Composable
+fun Modifier.pageMargins(horizontal: Dp, vertical: Dp): Modifier {
+    val isCompact = isCompactWidth()
+    return padding(horizontal = if (isCompact) 16.dp else horizontal, vertical = if (isCompact) 16.dp else vertical)
 }
 
 /**
@@ -200,14 +245,15 @@ fun StatusLabel(text: String, dotColor: Color, modifier: Modifier = Modifier, is
  * it stops, a loader says what's happening, so a blank or frozen picture never looks like the app is stuck. Once Live
  * gives up its quick retries it says what's wrong instead, with failedAction under it (how to retry, where the screen
  * has a way to); onFailed tells the caller, and raising retryRequest tries again at once. isPaused holds the picture
- * (see Live.isPaused).
+ * (see Live.isPaused). isFitted sizes the picture to the video's own shape, centred, rather than stretched over the
+ * whole space; videoLayer then moves and scales it (zoom), clipped to the space.
  */
 @Composable
 fun LiveVideo(
     cam: Cam, hd: Boolean, modifier: Modifier = Modifier, surface: Boolean = false, muted: Boolean = true,
     onPlaying: (Boolean) -> Unit = {}, onFirstFrame: () -> Unit = {},
     retryRequest: Int = 0, onFailed: (Boolean) -> Unit = {}, failedAction: @Composable () -> Unit = {},
-    isPaused: Boolean = false,
+    isPaused: Boolean = false, isFitted: Boolean = false, videoLayer: GraphicsLayerScope.() -> Unit = {},
 ) {
     key(cam.getStreamUrl(hd)) {
         // what the viewer is waiting for, null while the picture is live; and whether it failed rather than is loading
@@ -232,10 +278,14 @@ fun LiveVideo(
             isFailed = false
         }
         LaunchedEffect(isPaused, shownLive) { shownLive?.isPaused = isPaused }
-        Box(modifier) {
+        // the video's width over its height, from its pixels and their shape; 0 until the first frame says
+        var videoAspect by remember { mutableFloatStateOf(0f) }
+        Box(modifier.clipToBounds(), contentAlignment = Alignment.Center) {
             AndroidView(
                 factory = { context ->
-                    val videoView = if (surface) SurfaceView(context) else TextureView(context)
+                    // a TextureView is opaque: video has no see-through parts, and the TV then needn't blend every frame
+                    // with what's under it (its fade-in is the layer's alpha, not the view's)
+                    val videoView = if (surface) SurfaceView(context) else TextureView(context).apply { isOpaque = true }
                     val live = Live(context, cam, hd, videoView, muted)
                     shownLive = live
                     live.onStreamLost = { error ->
@@ -272,12 +322,20 @@ fun LiveVideo(
                         override fun onPlaybackStateChanged(state: Int) {
                             if (state == Player.STATE_BUFFERING && waitingText == null) waitingText = "Reconnecting…"
                         }
+
+                        override fun onVideoSizeChanged(size: VideoSize) {
+                            if (size.width > 0 && size.height > 0) videoAspect = size.width * size.pixelWidthHeightRatio / size.height
+                        }
                     })
                     videoView.tag = live
                     videoView
                 },
                 onRelease = { (it.tag as Live).release() },
-                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = pictureAlpha },
+                modifier = (if (isFitted && videoAspect > 0f) Modifier.aspectRatio(videoAspect) else Modifier.fillMaxSize())
+                    .graphicsLayer {
+                        alpha = pictureAlpha
+                        videoLayer()
+                    },
             )
             VideoWaiting(waitingText, isFailed, failedAction)
         }

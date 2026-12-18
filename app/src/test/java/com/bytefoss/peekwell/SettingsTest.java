@@ -164,7 +164,7 @@ public class SettingsTest {
     }
 
     @Test
-    public void findsACameraAgainAfterItsAddressChanges() {
+    public void offersANewAddressWithoutMovingTheCamera() {
         Cam moved = camAt("192.168.1.52", "urn:uuid:aaa");
         Cam unchanged = camAt("192.168.1.60", "urn:uuid:bbb");
         Cam learning = camAt("192.168.1.70", ""); // saved before IDs were learned
@@ -176,14 +176,101 @@ public class SettingsTest {
         List<Cam> result = Cam.applyDiscovery(Arrays.asList(moved, unchanged, learning, gone), found);
 
         assertEquals(Collections.singletonList(moved), result);
-        assertEquals("192.168.1.99", moved.host);
-        assertEquals("http://192.168.1.99:2020/onvif/service", moved.eventsUrl);
-        assertEquals("rtsp://192.168.1.99:554/stream1", moved.streamUrlHd);
-        assertEquals("rtsp://u:p@192.168.1.99:554/stream2", moved.streamUrlSd);
-        assertEquals("192.168.1.60", unchanged.host);
+        assertEquals("192.168.1.99", moved.movedTo); // offered, for the user to accept
+        assertEquals("192.168.1.52", moved.host); // not moved yet
+        assertEquals("rtsp://192.168.1.52:554/stream1", moved.streamUrlHd);
+        assertEquals("", unchanged.movedTo);
         assertEquals("urn:uuid:ccc", learning.deviceId); // learned from the camera at its address
         assertEquals("192.168.1.70", learning.host); // only learned, not moved
-        assertEquals("192.168.1.80", gone.host);
+        assertEquals("", gone.movedTo);
+
+        // found again on the next pass: not offered twice; turned down: not offered again
+        assertEquals(Collections.emptyList(), Cam.applyDiscovery(Collections.singletonList(moved), found));
+        moved.moveDeclined = moved.movedTo;
+        moved.movedTo = "";
+        assertEquals(Collections.emptyList(), Cam.applyDiscovery(Collections.singletonList(moved), found));
+        assertEquals("", moved.movedTo);
+    }
+
+    @Test
+    public void anOfferThatNoLongerHoldsIsWithdrawn() {
+        Cam c = camAt("192.168.1.52", "urn:uuid:aaa");
+        c.movedTo = "192.168.1.99"; // offered on an earlier pass
+        // back at its saved address: the offer goes, and so does an address turned down
+        c.moveDeclined = "192.168.1.77";
+        Cam.applyDiscovery(Collections.singletonList(c), Collections.singletonList(
+                new kotlin.Triple<>("192.168.1.52", "C320WS", "urn:uuid:aaa")));
+        assertEquals("", c.movedTo);
+        assertEquals("", c.moveDeclined);
+        // nothing claims its ID any more: withdrawn
+        c.movedTo = "192.168.1.99";
+        Cam.applyDiscovery(Collections.singletonList(c), Collections.singletonList(
+                new kotlin.Triple<>("192.168.1.99", "Phone", "urn:uuid:other")));
+        assertEquals("", c.movedTo);
+        // another address claims it now: offered there instead
+        c.movedTo = "192.168.1.99";
+        assertEquals(Collections.singletonList(c), Cam.applyDiscovery(Collections.singletonList(c), Collections.singletonList(
+                new kotlin.Triple<>("192.168.1.98", "C320WS", "urn:uuid:aaa"))));
+        assertEquals("192.168.1.98", c.movedTo);
+    }
+
+    @Test
+    public void aDeviceCopyingACamerasIdIsntOffered() {
+        // the real camera still answers at its address: a copy elsewhere is ignored
+        Cam online = camAt("192.168.1.52", "urn:uuid:aaa");
+        assertEquals(Collections.emptyList(), Cam.applyDiscovery(Collections.singletonList(online), Arrays.asList(
+                new kotlin.Triple<>("192.168.1.66", "C320WS", "urn:uuid:aaa"),
+                new kotlin.Triple<>("192.168.1.52", "C320WS", "urn:uuid:aaa"))));
+        // offline, but two addresses claim its ID: can't tell which is the camera
+        Cam offline = camAt("192.168.1.52", "urn:uuid:aaa");
+        assertEquals(Collections.emptyList(), Cam.applyDiscovery(Collections.singletonList(offline), Arrays.asList(
+                new kotlin.Triple<>("192.168.1.66", "C320WS", "urn:uuid:aaa"),
+                new kotlin.Triple<>("192.168.1.99", "C320WS", "urn:uuid:aaa"))));
+        // an address on the internet is never offered
+        assertEquals(Collections.emptyList(), Cam.applyDiscovery(Collections.singletonList(offline), Collections.singletonList(
+                new kotlin.Triple<>("203.0.113.9", "C320WS", "urn:uuid:aaa"))));
+        assertEquals("", offline.movedTo);
+        assertEquals("192.168.1.52", offline.host);
+    }
+
+    @Test
+    public void localAddressesAreTheHomeNetworkOnes() {
+        assertTrue(Cam.isLocalAddress("192.168.1.9"));
+        assertTrue(Cam.isLocalAddress("10.0.0.7"));
+        assertTrue(Cam.isLocalAddress("172.16.0.1"));
+        assertTrue(Cam.isLocalAddress("172.31.255.1"));
+        assertTrue(Cam.isLocalAddress("169.254.3.4"));
+        assertFalse(Cam.isLocalAddress("172.32.0.1"));
+        assertFalse(Cam.isLocalAddress("8.8.8.8"));
+        assertFalse(Cam.isLocalAddress("192.169.1.1"));
+        assertFalse(Cam.isLocalAddress("192.168.1"));
+        assertFalse(Cam.isLocalAddress("192.168.1.300"));
+        assertFalse(Cam.isLocalAddress(""));
+    }
+
+    @Test
+    public void theLoginOnlyGoesToTheCamerasOwnIp() {
+        Cam c = camAt("192.168.1.52", "urn:uuid:aaa");
+        c.streamUrlHd = "rtsp://evil:x@203.0.113.9:8554/live/main"; // an address the camera gave, somewhere else
+        c.streamUrlSd = "rtsp://example.com/sub";
+        assertTrue(c.getStreamUrl(true), c.getStreamUrl(true).endsWith("@192.168.1.52:8554/live/main"));
+        assertTrue(c.getStreamUrl(false), c.getStreamUrl(false).endsWith("@192.168.1.52/sub"));
+        assertFalse(c.getStreamUrl(true).contains("203.0.113.9"));
+        c.streamUrlHd = "http://203.0.113.9/live"; // not RTSP: the usual stream on the camera
+        assertTrue(c.getStreamUrl(true), c.getStreamUrl(true).endsWith("@192.168.1.52:554/stream1"));
+    }
+
+    @Test
+    public void pinningKeepsThePortAndPath() {
+        assertEquals("http://10.0.0.5:2020/onvif/events", Onvif.pinHost("http://203.0.113.9:2020/onvif/events", "10.0.0.5"));
+        assertEquals("rtsp://10.0.0.5:554/a@b", Onvif.pinHost("rtsp://u:p@cam.example:554/a@b", "10.0.0.5"));
+        assertEquals("http://10.0.0.5", Onvif.pinHost("http://[2001:db8::1]", "10.0.0.5"));
+        assertEquals("http://10.0.0.5/x?y=1", Onvif.pinHost("http://1.2.3.4/x?y=1", "10.0.0.5"));
+        assertEquals("", Onvif.pinHost("", "10.0.0.5"));
+        assertEquals("", Onvif.pinHost("not a url", "10.0.0.5"));
+        // a login with an unencoded / in it
+        assertEquals("rtsp://10.0.0.5:554/Streaming/Channels/101",
+                Onvif.pinHost("rtsp://admin:pa/ss@192.168.1.9:554/Streaming/Channels/101", "10.0.0.5"));
     }
 
     @Test

@@ -3,6 +3,7 @@ package com.bytefoss.peekwell
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
@@ -37,15 +38,33 @@ class MotionService : Service() {
         super.onCreate()
         val notificationManager = getSystemService(NotificationManager::class.java)
         notificationManager.createNotificationChannel(NotificationChannel("watch", "Motion alerts", NotificationManager.IMPORTANCE_MIN))
-        val notification = Notification.Builder(this, "watch")
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("Watching cameras for motion")
-            .setColor(AppColors.primary.toArgb())
-            .build()
+        val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, notification)
         overlay = Overlay(this)
         announcer = Announcer(this) // the speech engine warms up now, not on the first alert
+    }
+
+    /**
+     * The service's own notification: that it's watching, or, while a camera may have moved, that opening Peekwell
+     * asks about it (its alerts are off until then). Opens the app.
+     */
+    private fun buildNotification(): Notification {
+        val moved = Cam.loadCameras(this).firstOrNull { it.movedTo.isNotEmpty() }
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        return Notification.Builder(this, "watch")
+            .setSmallIcon(R.drawable.ic_notification)
+            .setContentTitle(if (moved == null) "Watching cameras for motion" else "${moved.name} may have moved")
+            .apply { if (moved != null) setContentText("No alerts from it until you open Peekwell and confirm its new address") }
+            .setContentIntent(open)
+            .setColor(AppColors.primary.toArgb())
+            .build()
+    }
+
+    /** Shows whether a camera may have moved, after discovery or the user's answer changed it. */
+    private fun updateNotification() {
+        getSystemService(NotificationManager::class.java).notify(1, buildNotification())
     }
 
     /** Opening the app starts this too; only a first start or a "reload" extra (the camera list changed) restarts. */
@@ -70,6 +89,7 @@ class MotionService : Service() {
             if (started) return START_STICKY
         }
         val reload = intent?.getBooleanExtra("reload", false) ?: false
+        if (started) updateNotification() // the user may have answered about a moved camera
         if (started && !reload) return START_STICKY
         started = true
         val cams = Cam.loadCameras(this)
@@ -87,22 +107,26 @@ class MotionService : Service() {
             }
         }
         // learn the stable ID of any camera without one, so it can be found again if its address changes
-        Thread({ runCatching { Cam.updateFromDiscovery(this) } }, "discovery").start()
+        Thread({
+            runCatching { Cam.updateFromDiscovery(this) }
+            main.post(::updateNotification)
+        }, "discovery").start()
         return START_STICKY
     }
 
     /**
-     * A camera stopped answering for a while: its router may have given it a new address. Discovery finds it under its
-     * stable ID; when one moved, the watchers restart with the new addresses. At most every 5 minutes.
+     * A camera stopped answering for a while: its router may have given it a new address. Discovery looks for it under
+     * its stable ID and notes any new address, which the grid offers the next time it's opened; the watchers restart
+     * once the user accepts it. At most every 5 minutes.
      */
     private fun findMovedCameras() {
         val now = SystemClock.elapsedRealtime()
         if (lastDiscoveryAt != 0L && now - lastDiscoveryAt < 5 * 60_000L) return
         lastDiscoveryAt = now
         Thread({
-            val isMoved = runCatching { Cam.updateFromDiscovery(this) }.getOrDefault(false)
-            Log.i(TAG, if (isMoved) "a camera moved to a new address; watching it there" else "no camera found at a new address")
-            if (isMoved) main.post { syncService(this, true) }
+            val isOffered = runCatching { Cam.updateFromDiscovery(this) }.getOrDefault(false)
+            Log.i(TAG, if (isOffered) "a camera may be at a new address; the grid will ask" else "no camera found at a new address")
+            main.post(::updateNotification)
         }, "discovery").start()
     }
 

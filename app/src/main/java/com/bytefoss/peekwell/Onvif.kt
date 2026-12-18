@@ -35,8 +35,9 @@ class Onvif @JvmOverloads constructor(
     private val service: String = if (':' in cam.host) "http://${cam.host}/onvif/device_service"
     else "http://${cam.host}:2020/onvif/service",
 ) {
-    // Where events are, as the camera said when it was saved; its device service when it wasn't asked
-    private val events = cam.eventsUrl.ifEmpty { service }
+    // Where events are, as the camera said when it was saved, at the camera's own IP; its device service when it
+    // wasn't asked
+    private val events = pinHost(cam.eventsUrl, cam.host.substringBefore(':')).ifEmpty { service }
     private var offsetMs = 0L // camera clock minus ours
     @Volatile private var pulling: HttpURLConnection? = null // the pull in flight, so abort() can cut it short
 
@@ -95,8 +96,10 @@ class Onvif @JvmOverloads constructor(
     fun findServiceAddresses(): List<String> {
         val capabilities = postSoap(service, "<GetCapabilities xmlns=\"$DEVICE\"><Category>All</Category></GetCapabilities>",
             null, auth = true, pull = false, timeoutMs = 10_000)
-        val eventsUrl = getTagText(capabilities.substringAfter("Events>", ""), "XAddr")
-        val mediaUrl = getTagText(capabilities.substringAfter("Media>", ""), "XAddr").ifEmpty { service }
+        // only the port and path are taken from the camera's answer: the login only ever goes to its own IP
+        val ip = cam.host.substringBefore(':')
+        val eventsUrl = pinHost(getTagText(capabilities.substringAfter("Events>", ""), "XAddr"), ip)
+        val mediaUrl = pinHost(getTagText(capabilities.substringAfter("Media>", ""), "XAddr"), ip).ifEmpty { service }
         val profilesResponse = postSoap(mediaUrl, "<GetProfiles xmlns=\"$MEDIA\"/>",
             null, auth = true, pull = false, timeoutMs = 10_000)
         // (token, width) of every profile that has video
@@ -105,8 +108,8 @@ class Onvif @JvmOverloads constructor(
             profile.groupValues[1] to width
         }.toList()
         if (videoProfiles.isEmpty()) throw IOException("the camera has no video profiles")
-        cam.streamUrlHd = getStreamUri(mediaUrl, videoProfiles.maxBy { it.second }.first)
-        cam.streamUrlSd = getStreamUri(mediaUrl, videoProfiles.minBy { it.second }.first)
+        cam.streamUrlHd = pinHost(getStreamUri(mediaUrl, videoProfiles.maxBy { it.second }.first), ip)
+        cam.streamUrlSd = pinHost(getStreamUri(mediaUrl, videoProfiles.minBy { it.second }.first), ip)
         cam.eventsUrl = eventsUrl
         return PROFILE.findAll(profilesResponse).mapNotNull { profile ->
             val encoder = profile.groupValues[2].substringAfter("VideoEncoderConfiguration", "")
@@ -146,7 +149,7 @@ class Onvif @JvmOverloads constructor(
      */
     @Throws(IOException::class)
     fun listEventKinds(): List<String> {
-        val response = postSoap(cam.eventsUrl.ifEmpty { service }, "<GetEventProperties xmlns=\"$EVENTS\"/>",
+        val response = postSoap(pinHost(cam.eventsUrl, cam.host.substringBefore(':')).ifEmpty { service }, "<GetEventProperties xmlns=\"$EVENTS\"/>",
             "$EVENTS/EventPortType/GetEventPropertiesRequest", auth = true, pull = false, timeoutMs = 10_000)
         return listOfferedLabels(response)
     }
@@ -203,6 +206,7 @@ class Onvif @JvmOverloads constructor(
                 connection.connectTimeout = 5_000
                 connection.readTimeout = timeoutMs
                 connection.doOutput = true
+                connection.instanceFollowRedirects = false // a redirect could take the login to another host
                 connection.setRequestProperty("Content-Type", "application/soap+xml; charset=utf-8")
                 // some cameras (a C320WS) close the connection after each answer; a pooled one then fails with
                 // "unexpected end of stream"
@@ -216,6 +220,10 @@ class Onvif @JvmOverloads constructor(
                 if (code == 401 && auth && digestLogin == null && challenge.startsWith("Digest", ignoreCase = true)) {
                     digestLogin = buildDigestLogin(challenge, URL(url).file.ifEmpty { "/" })
                     continue
+                }
+                if (code in 300..399) {
+                    // not followed, as a redirect could take the login to another host: say so, not an empty answer
+                    throw IOException("HTTP $code to ${connection.getHeaderField("Location").orEmpty()}, not followed")
                 }
                 val response = readText(if (code < 400) connection.inputStream else connection.errorStream)
                 if (code >= 400) {
@@ -274,6 +282,9 @@ class Onvif @JvmOverloads constructor(
         private val VALUE = Regex("""\bValue="([^"]*)"""")
         private val UTC: TimeZone = TimeZone.getTimeZone("UTC")
         private val RNG = SecureRandom()
+        // scheme://, then (dropped) any login and the host, then :port and the rest
+        private val URL_PARTS = Regex("""([a-zA-Z][a-zA-Z0-9+.-]*://)(?:[^/@]*@)?(?:\[[^\]/]*]|[^/:?#@]*)(:\d+)?([/?#].*)?""",
+            RegexOption.DOT_MATCHES_ALL)
         private val IPV4_URL = Regex("""http://\d+\.\d+\.\d+\.\d+(:\d+)?/.*""")
         private const val EVENTS = "http://www.onvif.org/ver10/events/wsdl"
         private const val WSN = "http://docs.oasis-open.org/wsn/b-2"
@@ -420,6 +431,21 @@ class Onvif @JvmOverloads constructor(
                 }
             }
             return found.values.toList()
+        }
+
+        /**
+         * url with its host set to ip and any login in it dropped, keeping its scheme, port and path: "" for "" or an
+         * address that can't be read. So a camera can't send the app, and its login, to another host.
+         */
+        @JvmStatic
+        fun pinHost(url: String, ip: String): String {
+            val trimmed = url.trim()
+            // a login with an unencoded / or @ in it: the host is after its last @
+            val parts = URL_PARTS.matchEntire(trimmed)
+                ?: (if ("://" in trimmed && '@' in trimmed) URL_PARTS.matchEntire(
+                    trimmed.substringBefore("://") + "://" + trimmed.substringAfterLast('@')) else null)
+                ?: return ""
+            return parts.groupValues[1] + ip + parts.groupValues[2] + parts.groupValues[3]
         }
 
         /**
